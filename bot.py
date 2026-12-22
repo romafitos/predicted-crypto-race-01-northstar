@@ -10,8 +10,8 @@ Strategy (validated on non-overlapping 24h races, Kraken data, 12 bps cost):
     only while its 7-day return is positive; same split-2 conditioning.
   Both: split lock at +0.6% (take profit) / -0.8% (stop) checked every
   minute, flatten 15 minutes before the deadline, kill switch at -2%
-  race equity, every position change split into two clips so the fill
-  count clears the minimum without extra turnover.
+  race equity, every position change split into clips below the venue's
+  25%-of-equity order cap so fills clear the minimum without extra turnover.
 
 The score is MPPM gamma=10 over two 12-hour UTC splits, so the bot
 protects each split's close return instead of chasing intra-split moves.
@@ -19,6 +19,7 @@ Runs outside the sandbox; standard library only; no secrets in the repo
 (the API key is read from a local file named by AGENT_SECRET_FILE).
 """
 
+import http.client
 import json
 import math
 import os
@@ -33,8 +34,8 @@ RACE_START = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc).timestamp()
 SPLIT2_START = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc).timestamp()
 RACE_END = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
 CORE = ["BTC-USD", "ETH-USD", "SOL-USD"]
-UNIVERSE = CORE + ["XRP-USD", "LINK-USD", "LTC-USD", "AVAX-USD",
-                   "ADA-USD", "NEAR-USD", "UNI-USD"]
+# Liquid core only: thinner alts hit the venue volume cap at tiny sizes.
+UNIVERSE = CORE
 KRAKEN = {"BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD",
           "XRP-USD": "XRPUSD", "LINK-USD": "LINKUSD", "LTC-USD": "LTCUSD",
           "AVAX-USD": "AVAXUSD", "ADA-USD": "ADAUSD", "NEAR-USD": "NEARUSD",
@@ -63,16 +64,25 @@ def api(path, body=None):
         BASE + path,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": "Bearer " + KEY,
-                 "Content-Type": "application/json"},
+                 "Content-Type": "application/json",
+                 "User-Agent": "NorthstarSteadyCrypto/1.0",
+                 "Accept": "application/json"},
         method="POST" if body is not None else "GET")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as err:
+    # Orders carry idempotent client_order_ids, so transport retries are safe.
+    for attempt in range(4):
         try:
-            return err.code, json.loads(err.read() or b"{}")
-        except Exception:
-            return err.code, {}
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as err:
+            try:
+                return err.code, json.loads(err.read() or b"{}")
+            except Exception:
+                return err.code, {}
+        except (http.client.RemoteDisconnected, http.client.IncompleteRead,
+                ConnectionResetError):
+            if attempt == 3:
+                raise
+            time.sleep(1 + attempt)
 
 
 def kraken_closes(symbol, hours):
@@ -137,16 +147,27 @@ def place_order(state, symbol, side, notional, price):
 
 
 def execute_delta(state, symbol, delta_usd, price):
-    """Move one symbol by delta_usd in two clips two minutes apart."""
+    """Move one symbol in clips below equity and per-minute volume caps."""
     if abs(delta_usd) < 50:
         return True
     side = "buy" if delta_usd > 0 else "sell"
-    half = abs(delta_usd) / 2
-    status, resp = place_order(state, symbol, side, half, price)
-    if status >= 400:
-        return False
-    state["pending"].append({"due": time.time() + 120, "symbol": symbol,
-                              "side": side, "notional": half})
+    clip = min(abs(delta_usd), 10000.0)
+    while True:
+        status, resp = place_order(state, symbol, side, clip, price)
+        if status < 400:
+            break
+        details = resp.get("details", {}) if isinstance(resp, dict) else {}
+        if details.get("reason") != "volume_cap" or not details.get("max_qty"):
+            return False
+        allowed = float(details["max_qty"]) * price * 0.95
+        if allowed < 250 or allowed >= clip * 0.99:
+            return False
+        clip = allowed
+    remaining = abs(delta_usd) - clip
+    if remaining >= 50:
+        state["pending"].append(
+            {"due": time.time() + 120, "symbol": symbol,
+             "delta_usd": math.copysign(remaining, delta_usd)})
     save_state(state)
     return True
 
@@ -213,6 +234,10 @@ def enter_split(state, split, equity, positions):
         save_state(state)
         _, positions = equity_and_positions()
         return enter_split(state, split, equity, positions)
+    if not ok:
+        log(f"enter split {split} incomplete; will retry remaining delta")
+        save_state(state)
+        return
     state["entered"][str(split)] = True
     save_state(state)
 
@@ -223,7 +248,10 @@ def run_pending(state):
     state["pending"] = [p for p in state["pending"] if p["due"] > now]
     for clip in due:
         price = kraken_closes(clip["symbol"], 1)[0]
-        place_order(state, clip["symbol"], clip["side"], clip["notional"], price)
+        delta = clip.get("delta_usd")
+        if delta is None:
+            delta = clip["notional"] if clip["side"] == "buy" else -clip["notional"]
+        execute_delta(state, clip["symbol"], delta, price)
     if due:
         save_state(state)
 
